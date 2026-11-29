@@ -1,0 +1,49 @@
+name: Build Rain Screensaver
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Xcode version
+        run: xcodebuild -version
+
+      - name: Install Metal Toolchain if needed
+        run: |
+          xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+
+      - name: Build Rain
+        run: |
+          xcodebuild \
+            -project rain.xcodeproj \
+            -target rain \
+            -configuration Release \
+            -sdk macosx \
+            ARCHS=arm64 \
+            MACOSX_DEPLOYMENT_TARGET=26.0 \
+            CODE_SIGNING_ALLOWED=NO \
+            CONFIGURATION_BUILD_DIR="$PWD/build" \
+            build
+
+      - name: Sign screensaver locally
+        run: |
+          codesign --force --sign - build/Rain.saver
+
+      - name: Package screensaver
+        run: |
+          ditto -c -k --keepParent build/Rain.saver Rain.zip
+
+      - name: Upload screensaver
+        uses: actions/upload-artifact@v4
+        with:
+          name: Rain-Screensaver
+          path: Rain.zip
