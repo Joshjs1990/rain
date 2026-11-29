@@ -28,6 +28,7 @@ struct RainUniforms {
     var k: SIMD4<Float> // parallax: glass offset (uv), glass zoom, street zoom
     var g: SIMD4<Float> // neon clock region: x, y, width, height (glass units)
     var h: SIMD4<Float> // neon clock brightness (flicker), enabled, -, -
+    var l: SIMD4<Float> // daylight blend (0 = original night, 1 = overcast day)
 }
 
 struct GPUDrop {
@@ -88,6 +89,7 @@ final class RainRenderer {
 
     /// The screen saver retains its cinematic drift; wallpaper can lock the camera.
     var cameraDriftEnabled = true
+    var daylight: Float = 0
 
     // Parallax: a slow, gentle camera drift. Nearer layers move further.
     private static let streetShift: Float = 0.006   // far street (uv)
@@ -212,7 +214,8 @@ final class RainRenderer {
             f: .zero,
             k: .zero,
             g: .zero,
-            h: .zero)
+            h: .zero,
+            l: SIMD4(min(1, max(0, daylight)), 0, 0, 0))
         let cam: SIMD2<Float> = cameraDriftEnabled ? cameraPosition() : .zero
         let street = -cam * Self.streetShift
         let lights = -cam * Self.bokehShift

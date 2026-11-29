@@ -20,6 +20,7 @@ struct Uniforms {
     float4 k; // parallax: glass offset (uv), glass zoom, street zoom
     float4 g; // neon clock region: x, y, width, height (glass units)
     float4 h; // neon clock brightness (flicker), enabled, -, -
+    float4 l; // daylight blend
 };
 struct DropInstance  { float4 a; float4 b; }; // a: x, y, radius, stretch
 struct BokehInstance { float4 a; float4 b; }; // a: x, y, radius, intensity | b: rgb, seed
@@ -117,6 +118,24 @@ float3 proceduralStreet(float2 g, float aspect, float4 P) {
     return mix(col, asphalt, road);
 }
 
+// Overcast daylight uses the same street geometry but diffuse ambient light,
+// subdued facades and wet grey asphalt instead of night-time emissive haze.
+float3 daytimeStreet(float2 g, float aspect, float4 P) {
+    float y = g.y;
+    float horizon = P.y;
+    float side = saturate(abs(g.x / aspect - P.x) / max(P.x, 1.0 - P.x));
+    float3 sky = mix(float3(0.29, 0.35, 0.40), float3(0.43, 0.47, 0.49), smoothstep(0.0, horizon, y));
+    sky *= 0.94 + 0.12 * fbm(g * float2(1.2, 2.0) + P.w, 3);
+    float skyline = horizon - (0.06 + 0.42 * side * side) * (0.7 + 0.6 * fbm(float2(g.x * 1.7 + P.w, 2.3), 3));
+    float building = smoothstep(skyline - 0.05, skyline + 0.05, y) * (1.0 - smoothstep(horizon, horizon + 0.12, y));
+    float3 facade = mix(float3(0.10, 0.13, 0.15), float3(0.23, 0.26, 0.27), fbm(g * float2(2.5, 1.8) + 4.0 + P.w, 3));
+    float3 col = mix(sky, facade, building * 0.93);
+    float road = smoothstep(horizon - 0.01, horizon + 0.10, y);
+    float streak = fbm(float2(g.x * 4.0 + P.w, y * 0.6 + 1.0), 3);
+    float3 asphalt = float3(0.085, 0.105, 0.12) + float3(0.12, 0.14, 0.15) * streak * exp(-max(0.0, y - horizon) * 2.5);
+    return mix(col, asphalt, road);
+}
+
 float3 photoSample(texture2d<float> photo, sampler s, float2 uv, float viewAspect, float photoAspect) {
     float2 p = uv - 0.5;
     if (viewAspect > photoAspect) p.y *= photoAspect / viewAspect;
@@ -161,9 +180,12 @@ fragment float4 sceneFragment(FSOut in [[stage_in]],
     float3 col = U.c.y > 0.5
         ? photoSample(photo, s, uvS, aspect, U.c.x) * U.c.z
         : proceduralStreet(g, aspect, U.e);
+    if (U.l.x > 0.0 && U.c.y < 0.5) {
+        col = mix(col, daytimeStreet(g, aspect, U.e), U.l.x);
+    }
     // the sign hangs just behind the glass: it drifts with the bokeh layer
     float2 gs = float2(in.uv.x * aspect, in.uv.y) - U.f.zw;
-    col += neonClock(gs, U, clock0, clock1, clock2, clock3, s);
+    col += neonClock(gs, U, clock0, clock1, clock2, clock3, s) * mix(1.0, 0.35, U.l.x);
     return float4(col, 1.0);
 }
 
@@ -190,7 +212,7 @@ vertex BokehVOut bokehVertex(uint vid [[vertex_id]],
     o.position = float4(glassToClip(g, aspect), 0.0, 1.0);
     o.local = corner;
     o.color = b.b.rgb;
-    o.intensity = b.a.w;
+    o.intensity = b.a.w * mix(1.0, 0.15, U.l.x);
     o.seed = b.b.w;
     o.catDir = (b.a.xy - float2(aspect * 0.5, 0.5)) / float2(aspect * 0.5, 0.5);
     return o;
@@ -385,7 +407,7 @@ fragment float4 compositeFragment(FSOut in [[stage_in]],
 
     float3 blurCol = blurT.sample(s, uv).rgb;
     float lum = dot(blurCol, float3(0.2126, 0.7152, 0.0722));
-    float3 fogCol = blurCol * 0.8 + lum * 0.12 + float3(0.008, 0.010, 0.013); // milky scatter
+    float3 fogCol = blurCol * 0.8 + lum * 0.12 + mix(float3(0.008, 0.010, 0.013), float3(0.035, 0.040, 0.045), U.l.x); // milky scatter
     float3 glass = mix(clearCol, fogCol, fog);
 
     Bead b1 = microDrop(g,  90.0,  0.0, aspect, 0.0, fogT, s);
