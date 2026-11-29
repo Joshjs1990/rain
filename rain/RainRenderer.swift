@@ -218,8 +218,10 @@ final class RainRenderer {
         let lights = -cam * Self.bokehShift
         let pane = -cam * Self.glassShift
         u.f = SIMD4(street.x, street.y, lights.x * aspect, lights.y)
-        // Each layer is zoomed just enough that its edges never come into view
-        u.k = SIMD4(pane.x, pane.y, 1 + 2.2 * Self.glassShift, 1 + 2.2 * Self.streetShift)
+        // Overscan is only needed for the moving camera. A fixed wallpaper uses the full frame.
+        let glassZoom: Float = cameraDriftEnabled ? 1 + 2.2 * Self.glassShift : 1
+        let streetZoom: Float = cameraDriftEnabled ? 1 + 2.2 * Self.streetShift : 1
+        u.k = SIMD4(pane.x, pane.y, glassZoom, streetZoom)
         needsFogInit = false
         let uSize = MemoryLayout<RainUniforms>.stride
 
