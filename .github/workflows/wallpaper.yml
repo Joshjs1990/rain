@@ -1,0 +1,29 @@
+name: Build Rain Wallpaper
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'wallpaper/**'
+      - 'rain/**'
+      - '.github/workflows/wallpaper.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare Metal
+        run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+      - name: Build wallpaper application
+        run: bash wallpaper/build.sh
+      - name: Upload wallpaper
+        uses: actions/upload-artifact@v4
+        with:
+          name: Rain-Wallpaper
+          path: build-wallpaper/RainWallpaper.zip
+          if-no-files-found: error
