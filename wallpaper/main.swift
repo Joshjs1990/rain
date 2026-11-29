@@ -59,6 +59,7 @@ final class WallpaperView: NSView {
         resizeDrawable()
         renderer = RainRenderer(layer: metalLayer, bundle: .main, isPreview: false)
         renderer?.clockEnabled = clock
+        renderer?.cameraDriftEnabled = false
         return renderer != nil
     }
 

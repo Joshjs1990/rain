@@ -86,6 +86,9 @@ final class RainRenderer {
     /// Neon clock in the top-right corner (off by default, see RainOptions).
     var clockEnabled = false
 
+    /// The screen saver retains its cinematic drift; wallpaper can lock the camera.
+    var cameraDriftEnabled = true
+
     // Parallax: a slow, gentle camera drift. Nearer layers move further.
     private static let streetShift: Float = 0.006   // far street (uv)
     private static let bokehShift: Float = 0.016    // out-of-focus lights
@@ -210,7 +213,7 @@ final class RainRenderer {
             k: .zero,
             g: .zero,
             h: .zero)
-        let cam = cameraPosition()
+        let cam: SIMD2<Float> = cameraDriftEnabled ? cameraPosition() : .zero
         let street = -cam * Self.streetShift
         let lights = -cam * Self.bokehShift
         let pane = -cam * Self.glassShift

@@ -1,6 +1,6 @@
 # Rain Wallpaper (experimental personal fork)
 
-A desktop-level, click-through AppKit window per display hosts the original Rain Metal renderer. The existing screen saver and its workflow are unchanged.
+A desktop-level, click-through AppKit window per display hosts the original Rain Metal renderer. The existing screen saver and its workflow are unchanged. The wallpaper camera is fixed: the glass, street and clock no longer drift with the camera, while rain, traffic, reflections and condensation remain animated.
 
 Build: run **Build Rain Wallpaper** in Actions, download the Rain-Wallpaper artifact, unzip it and then unzip RainWallpaper.zip. Move the app into Applications before launching. macOS 26+ on Apple Silicon required. The app is ad-hoc signed, not notarized. Verify the artifact came from your own workflow before using Apple's Open Anyway approval.
 
