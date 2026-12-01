@@ -19,11 +19,12 @@ struct Uniforms {
     float4 f; // parallax: street offset (uv), bokeh offset (glass units)
     float4 k; // parallax: glass offset (uv), glass zoom, street zoom
     float4 g; // neon clock region: x, y, width, height (glass units)
-    float4 h; // neon clock brightness (flicker), enabled, -, -
-    float4 l; // daylight blend
+    float4 h; // neon clock brightness (flicker), clock enabled, heavy rain, daylight
+    float4 m; // scene: kind (0 Street, 1 River, 2 Tokyo, 3 Skyscrapers, 4 Landing, 5 Airport), shape-layer weights: sharp, soft, haze
 };
 struct DropInstance  { float4 a; float4 b; }; // a: x, y, radius, stretch
 struct BokehInstance { float4 a; float4 b; }; // a: x, y, radius, intensity | b: rgb, seed
+struct ShapeInstance { float4 a; float4 b; float4 c; float4 d; }; // p0p1 | p2p3 | rgb, intensity | kind, width, pattern, reflection
 
 constant float2 kQuad[4] = { float2(-1.0, -1.0), float2(1.0, -1.0), float2(-1.0, 1.0), float2(1.0, 1.0) };
 
@@ -118,8 +119,124 @@ float3 proceduralStreet(float2 g, float aspect, float4 P) {
     return mix(col, asphalt, road);
 }
 
-// Overcast daylight uses the same street geometry but diffuse ambient light,
-// subdued facades and wet grey asphalt instead of night-time emissive haze.
+// River: night sky, a far skyline of lit windows, dark water, the window ledge.
+float3 riverBackground(float2 g, float t, float4 P) {
+    float hz = P.x, sk = P.y;
+    float y = g.y;
+    float3 col = float3(0.004, 0.007, 0.016) * (1.2 - y);
+    col += float3(0.04, 0.024, 0.012) * exp(-abs(y - hz) * 9.0);
+
+    // skyline: blocks of different heights with softened edges
+    float bx = g.x * 9.0;
+    float h0 = fbm(float2(floor(bx) / 9.0 * 3.0 + 2.0 + sk, 5.0), 2);
+    float h1 = fbm(float2(floor(bx + 1.0) / 9.0 * 3.0 + 2.0 + sk, 5.0), 2);
+    float skyLine = hz - (0.05 + 0.20 * mix(h0, h1, smoothstep(0.88, 1.0, fract(bx))));
+    float bld = smoothstep(skyLine - 0.004, skyLine + 0.004, y) * (1.0 - smoothstep(hz - 0.003, hz + 0.003, y));
+    float win = smoothstep(0.6, 0.85, fbm(float2(g.x * 35.0, y * 45.0) + sk, 2)) * bld;
+    col = col * (1.0 - bld * 0.75) + bld * float3(0.006, 0.006, 0.008) + win * float3(0.08, 0.055, 0.028);
+
+    // water with slow horizontal ripples catching the city glow
+    float water = smoothstep(hz - 0.002, hz + 0.004, y);
+    float dy = max(y - hz, 0.0);
+    float ripple = fbm(float2(g.x * 4.0, pow(dy, 0.6) * 120.0 + t * 0.35), 3);
+    float3 wcol = float3(0.003, 0.007, 0.011) + float3(0.03, 0.018, 0.01) * exp(-dy * 8.0) * ripple;
+    col = mix(col, wcol, water);
+
+    // the window ledge along the bottom of the frame
+    col *= 1.0 - smoothstep(0.925, 0.945, y) * 0.75;
+    return col;
+}
+
+// Rain hitting the river: rings spreading on the water and tiny splashes.
+// Worked out on the water plane, so perspective flattens the rings by itself.
+float rainRings(float2 g, float aspect, float t, float hz, float heavy) {
+    const float camH = 8.0, f = 0.9;
+    float dy = max(g.y - hz, 0.006);
+    float onWater = step(hz + 0.006, g.y) * (1.0 - step(0.925, g.y));
+    float z = camH * f / dy;                         // metres to that point of the water
+    float x = (g.x - aspect * 0.5) * z / f;
+    float fade = 1.0 - smoothstep(40.0, 90.0, z);
+    float total = 0.0;
+    for (int layer = 0; layer < 2; layer++) {
+        float fl = float(layer);
+        float cell = 1.1 + fl * 0.45;
+        float2 w = float2(x, z) / cell + float2(fl * 17.3, fl * 5.1);
+        float2 id = floor(w);
+        float2 fp = fract(w);
+        float3 h = hash32(id + 7.0 * fl);
+        float2 c = 0.25 + 0.5 * h.xy;
+        float period = (0.7 + 1.0 * h.z) * mix(1.0, 0.45, heavy);   // heavy rain: twice as many drops
+        float phase = hash12(id * 1.7 + 3.0 + fl);
+        float age = fract(t / period + phase) * period;   // seconds since the drop landed
+        float d = length((fp - c) * cell);                 // metres from the impact
+        float r = age * 0.75;
+        float life = saturate(1.0 - age / 0.7);
+        float wd = max(fwidth(d) * 1.2, 0.015);
+        float ring = (1.0 - smoothstep(0.0, wd, abs(d - r))) * life * life;
+        float ring2 = (1.0 - smoothstep(0.0, wd, abs(d - r * 0.55))) * life * life * 0.5;
+        float splash = (1.0 - smoothstep(0.0, max(fwidth(d) * 1.5, 0.03), d)) * saturate(1.0 - age / 0.08);
+        total += ring + ring2 + splash * 1.5;
+    }
+    return total * fade * onWater;
+}
+
+// Tokyo: a dark canyon of buildings, purple haze glowing above the street.
+float3 tokyoBackground(float2 g, float4 P) {
+    float vx = P.x, vy = P.y;
+    float3 col = float3(0.006, 0.004, 0.010);
+    float dvp = length(float2((g.x - vx) / 0.45, (g.y - vy + 0.25) / 0.45));
+    col += exp(-dvp * 2.2) * float3(0.09, 0.03, 0.12);
+    float road = smoothstep(vy - 0.005, vy + 0.03, g.y);
+    return col * (1.0 - road * 0.3) + road * float3(0.004, 0.004, 0.007);
+}
+
+// Skyscrapers: a cool night sky with a steel-grey city glow and slow clouds.
+// Below the horizon there is only the dark gap between buildings (the facades
+// themselves fill the view).
+float3 towersBackground(float2 g, float t, float4 P) {
+    float hz = P.y;
+    float y = g.y;
+    float up = saturate((hz - y) / hz);
+    float3 col = float3(0.005, 0.008, 0.020) * (0.6 + 0.4 * up)
+               + float3(0.030, 0.036, 0.052) * exp(-abs(y - hz) * 5.0)
+               + float3(0.020, 0.013, 0.008) * exp(-abs(y - hz) * 18.0);
+    float clouds = smoothstep(0.45, 0.75, fbm(float2(g.x * 1.6 + 3.0 + t * 0.004, y * 5.0 + 1.0), 4))
+                 * exp(-max(hz - y, 0.0) * 4.0) * step(y, hz);
+    col += clouds * float3(0.022, 0.025, 0.034);
+    float below = smoothstep(hz - 0.002, hz + 0.02, y);
+    return mix(col, float3(0.004, 0.005, 0.008) + float3(0.012, 0.014, 0.020) * exp(-(y - hz) * 12.0), below);
+}
+
+// Landing: low cloud lit from below by the city and the airfield, a dark, wet field.
+float3 landingBackground(float2 g, float t, float4 P) {
+    float hz = P.x;
+    float y = g.y;
+    float clouds = fbm(float2(g.x * 1.2 + 3.0 + P.y + t * 0.003, y * 3.5 + 2.0 + P.y * 0.37), 5);
+    float up = saturate((hz - y) / hz);
+    float3 col = float3(0.004, 0.005, 0.009) * (0.5 + 0.5 * up)
+               + float3(0.045, 0.032, 0.025) * exp(-max(hz - y, 0.0) * 4.0) * (0.5 + 0.8 * clouds) * step(y, hz);
+    float field = smoothstep(hz - 0.003, hz + 0.01, y);
+    float wet = 0.6 + 0.4 * fbm(float2(g.x * 6.0, y * 40.0), 3);
+    float3 ground = float3(0.003, 0.004, 0.005) + float3(0.016, 0.013, 0.012) * exp(-(y - hz) * 7.0) * wet;
+    return mix(col, ground, field);
+}
+
+// Airport: low cloud lit from below by the floodlit apron (sodium-warm, LED-cool or a mix),
+// the wet concrete catching the glow. P = (horizon, seed, warmth, -).
+float3 airportBackground(float2 g, float t, float4 P) {
+    float hz = P.x, seed = P.y, warm = P.z;
+    float y = g.y;
+    float clouds = fbm(float2(g.x * 1.1 + seed + t * 0.003, y * 3.2 + seed * 0.3), 5);
+    float3 glow = mix(float3(0.034, 0.034, 0.040), float3(0.060, 0.034, 0.018), warm);
+    float up = saturate((hz - y) / hz);
+    float3 sky = float3(0.003, 0.004, 0.008) * (0.4 + 0.6 * up)
+               + glow * exp(-max(hz - y, 0.0) * 3.5) * (0.45 + 0.9 * clouds);
+    float field = smoothstep(hz - 0.002, hz + 0.006, y);
+    float wet = 0.55 + 0.45 * fbm(float2(g.x * 5.0 + 3.0, y * 30.0), 3);
+    float3 ground = float3(0.004, 0.004, 0.005) + glow * 0.35 * exp(-(y - hz) * 6.0) * (0.7 + 0.3 * wet);
+    return mix(sky, ground, field);
+}
+
 float3 daytimeStreet(float2 g, float aspect, float4 P) {
     float y = g.y;
     float horizon = P.y;
@@ -134,6 +251,33 @@ float3 daytimeStreet(float2 g, float aspect, float4 P) {
     float streak = fbm(float2(g.x * 4.0 + P.w, y * 0.6 + 1.0), 3);
     float3 asphalt = float3(0.085, 0.105, 0.12) + float3(0.12, 0.14, 0.15) * streak * exp(-max(0.0, y - horizon) * 2.5);
     return mix(col, asphalt, road);
+}
+
+// Ambient overcast daylight, preserving each world's horizon and surfaces.
+float3 daytimeWorld(float2 g, float aspect, float t, float4 P, float kind) {
+    if (kind < 0.5) return daytimeStreet(g, aspect, P);
+    float hz = (kind > 1.5 && kind < 3.5) ? P.y : P.x;
+    float y = g.y;
+    float cloud = fbm(float2(g.x * 1.4 + t * 0.003 + P.y, y * 4.0), 4);
+    float3 sky = mix(float3(0.26, 0.32, 0.37), float3(0.42, 0.46, 0.49), cloud);
+    float3 ground = mix(float3(0.075, 0.095, 0.11), float3(0.17, 0.20, 0.22), fbm(float2(g.x * 5.0, y * 30.0), 3));
+    if (kind < 1.5) {
+        float bx = g.x * 9.0;
+        float h0 = fbm(float2(floor(bx) / 9.0 * 3.0 + 2.0 + P.y, 5.0), 2);
+        float h1 = fbm(float2(floor(bx + 1.0) / 9.0 * 3.0 + 2.0 + P.y, 5.0), 2);
+        float skyline = hz - (0.05 + 0.20 * mix(h0, h1, smoothstep(0.88, 1.0, fract(bx))));
+        float building = smoothstep(skyline - 0.004, skyline + 0.004, y) * (1.0 - smoothstep(hz - 0.003, hz + 0.003, y));
+        sky = mix(sky, float3(0.11, 0.15, 0.18), building);
+        float dy = max(y - hz, 0.0);
+        float ripple = fbm(float2(g.x * 4.0, pow(dy, 0.6) * 120.0 + t * 0.35), 3);
+        ground = float3(0.12, 0.17, 0.20) + float3(0.15, 0.17, 0.18) * ripple;
+    } else if (kind < 2.5) {
+        float canyon = saturate(abs(g.x - P.x) / max(aspect * 0.65, 0.01));
+        sky = mix(sky, float3(0.10, 0.13, 0.15) + cloud * 0.06, smoothstep(0.04, 0.7, canyon));
+    }
+    float3 col = mix(sky, ground, smoothstep(hz - 0.003, hz + 0.02, y));
+    if (kind < 1.5) col *= 1.0 - smoothstep(0.925, 0.945, y) * 0.75;
+    return col;
 }
 
 float3 photoSample(texture2d<float> photo, sampler s, float2 uv, float viewAspect, float photoAspect) {
@@ -173,19 +317,57 @@ fragment float4 sceneFragment(FSOut in [[stage_in]],
                               texture2d<float> clock1 [[texture(2)]],
                               texture2d<float> clock2 [[texture(3)]],
                               texture2d<float> clock3 [[texture(4)]],
+                              texture2d<float> shapesSharp [[texture(5)]],
+                              texture2d<float> shapesSoft [[texture(6)]],
+                              texture2d<float> shapesHaze [[texture(7)]],
                               sampler s [[sampler(0)]]) {
     float aspect = U.a.x;
+    float t = U.a.y;
+    float kind = U.m.x;
     float2 uvS = (in.uv - 0.5) / U.k.w + 0.5 + U.f.xy;   // parallax: far street
     float2 g = float2(uvS.x * aspect, uvS.y);
-    float3 col = U.c.y > 0.5
-        ? photoSample(photo, s, uvS, aspect, U.c.x) * U.c.z
-        : proceduralStreet(g, aspect, U.e);
-    if (U.l.x > 0.0 && U.c.y < 0.5) {
-        col = mix(col, daytimeStreet(g, aspect, U.e), U.l.x);
+    float3 col;
+    if (kind < 0.5) {
+        col = U.c.y > 0.5 ? photoSample(photo, s, uvS, aspect, U.c.x) * U.c.z : proceduralStreet(g, aspect, U.e);
+    } else if (kind < 1.5) {
+        col = riverBackground(g, t, U.e);
+    } else if (kind < 2.5) {
+        col = tokyoBackground(g, U.e);
+    } else if (kind < 3.5) {
+        col = towersBackground(g, t, U.e);
+    } else if (kind < 4.5) {
+        col = landingBackground(g, t, U.e);
+    } else {
+        col = airportBackground(g, t, U.e);
+    }
+
+    if (U.h.w > 0.0 && U.c.y < 0.5) col = mix(col, daytimeWorld(g, aspect, t, U.e, kind), U.h.w);
+    // neon tubes, panels and reflection streaks, out of focus at three radii
+    if (kind > 0.5) {
+        float3 soft = shapesSoft.sample(s, in.uv).rgb;
+        float3 layer = shapesSharp.sample(s, in.uv).rgb * U.m.y + soft * U.m.z
+                     + shapesHaze.sample(s, in.uv).rgb * U.m.w;
+        if (kind < 1.5) {
+            float hz = U.e.x;
+            float water = smoothstep(hz, hz + 0.01, g.y);
+            // the rain-stirred surface breaks the reflections up
+            layer *= mix(1.0, 0.65 + 0.7 * vnoise(float2(g.x * 180.0, g.y * 900.0 + t * 2.0)), water);
+            col += rainRings(g, aspect, t, hz, U.h.z) * (soft * 2.4 + 0.004);
+        }
+        if (kind > 2.5 && kind < 3.5) {
+            // building silhouettes (alpha of the facade layer) hide the sky and the city behind them
+            float cover = saturate(shapesSharp.sample(s, in.uv).a);
+            col = mix(col, float3(0.002, 0.003, 0.005), cover);
+        }
+        if (kind > 4.5) {
+            // the airframes (alpha of the opaque shapes) hide what is behind them
+            col *= 1.0 - saturate(shapesSharp.sample(s, in.uv).a);
+        }
+        col += layer;
     }
     // the sign hangs just behind the glass: it drifts with the bokeh layer
     float2 gs = float2(in.uv.x * aspect, in.uv.y) - U.f.zw;
-    col += neonClock(gs, U, clock0, clock1, clock2, clock3, s) * mix(1.0, 0.35, U.l.x);
+    col += neonClock(gs, U, clock0, clock1, clock2, clock3, s) * mix(1.0, 0.35, U.h.w);
     return float4(col, 1.0);
 }
 
@@ -212,7 +394,7 @@ vertex BokehVOut bokehVertex(uint vid [[vertex_id]],
     o.position = float4(glassToClip(g, aspect), 0.0, 1.0);
     o.local = corner;
     o.color = b.b.rgb;
-    o.intensity = b.a.w * mix(1.0, 0.15, U.l.x);
+    o.intensity = b.a.w * mix(1.0, 0.16, U.h.w);
     o.seed = b.b.w;
     o.catDir = (b.a.xy - float2(aspect * 0.5, 0.5)) / float2(aspect * 0.5, 0.5);
     return o;
@@ -249,6 +431,133 @@ fragment float4 bokehFragment(BokehVOut in [[stage_in]]) {
         col[c] = body * (0.72 + rim) * rings * dust;
     }
     return float4(col * in.color * in.intensity, 1.0);
+}
+
+// ───────────────────────── neon shapes & streaks ─────────────────────────
+
+struct ShapeVOut {
+    float4 position [[position]];
+    float2 g;
+    float2 uv;
+    float2 p0;
+    float2 p1;
+    float4 color;
+    float4 info;
+};
+
+vertex ShapeVOut shapeVertex(uint vid [[vertex_id]],
+                             uint iid [[instance_id]],
+                             const device ShapeInstance* inst [[buffer(0)]],
+                             constant Uniforms& U [[buffer(1)]]) {
+    ShapeInstance sh = inst[iid];
+    float aspect = U.a.x;
+    float2 off = U.f.zw;                       // drifts with the bokeh layer
+    float2 pos, uv;
+    if (sh.d.x > 0.5 && sh.d.x < 1.5) {        // tube: a capsule around p0→p1
+        float2 p0 = sh.a.xy, p1 = sh.a.zw;
+        float2 dir = p1 - p0;
+        float len = length(dir);
+        dir = len > 1e-6 ? dir / len : float2(1.0, 0.0);
+        float2 nrm = float2(-dir.y, dir.x);
+        float h = sh.d.y;                      // = 2 × half width: room for the soft edge
+        float2 corner = kQuad[vid];
+        float2 base = corner.x < 0.0 ? p0 - dir * h : p1 + dir * h;
+        pos = base + nrm * corner.y * h;
+        uv = corner;
+    } else {                                   // panel / streak: corners p0 p1 p2 p3, strip order 0 1 3 2
+        float2 P[4] = { sh.a.xy, sh.a.zw, sh.b.zw, sh.b.xy };
+        pos = P[vid];
+        uv = float2((vid == 1 || vid == 3) ? 1.0 : 0.0, vid >= 2 ? 1.0 : 0.0);
+    }
+    ShapeVOut o;
+    o.g = pos + off;
+    o.position = float4(glassToClip(o.g, aspect), 0.0, 1.0);
+    o.uv = uv;
+    o.p0 = sh.a.xy + off;
+    o.p1 = sh.a.zw + off;
+    o.color = sh.c;
+    o.info = sh.d;
+    return o;
+}
+
+float3 crownColor(float i) {   // must match TowersWorld.crownColors
+    if (i < 1.5) return float3(1.0, 0.85, 0.55);
+    if (i < 2.5) return float3(0.6, 0.8, 1.0);
+    if (i < 3.5) return float3(1.0, 1.0, 1.0);
+    if (i < 4.5) return float3(0.3, 0.6, 1.0);
+    return float3(1.0, 0.3, 0.5);
+}
+
+// A skyscraper facade: a grid of windows, some lit (warm homes, cool offices,
+// whole lit office floors), switching on and off over minutes; a lit crown on top.
+// color = (seed, share of lit windows, share of lit office floors, brightness),
+// info  = (3 + haze/2, columns, floors, crown colour index or 0).
+float4 facadeColor(ShapeVOut in, float t, float daylight) {
+    float haze = (in.info.x - 3.0) * 2.0;
+    float cols = in.info.y, floors = in.info.z, crown = in.info.w;
+    float seed = in.color.x, pLit = in.color.y, office = in.color.z, bright = in.color.w;
+    float2 c = float2(in.uv.x * cols, (1.0 - in.uv.y) * floors);
+    float2 i = floor(c), fr = fract(c);
+    float win = smoothstep(0.12, 0.2, fr.x) * (1.0 - smoothstep(0.8, 0.88, fr.x))
+              * smoothstep(0.18, 0.28, fr.y) * (1.0 - smoothstep(0.75, 0.85, fr.y));
+    bool litFloor = hash12(float2(i.y * 1.7 + seed, seed * 3.1)) < office;
+    float period = 60.0 + 180.0 * hash12(i + seed * 0.37);              // each window has its own evening
+    float epoch = floor((t + period * hash12(i * 1.9 + seed)) / period);
+    float hw = hash12(float2(i.x * 3.1 + seed * 7.0 + epoch * 13.7, i.y * 1.3 + seed));
+    float lit = litFloor ? step(hw, 0.92) : step(hw, pLit);
+    float tint = hash12(float2(i.x + seed * 2.0, i.y * 2.3));
+    float3 col = (litFloor || tint < 0.35) ? float3(0.80, 0.90, 1.0)
+               : (tint > 0.93 ? float3(0.75, 1.0, 0.85) : float3(1.0, 0.76, 0.48));
+    float level = 0.55 + 0.45 * hash12(float2(i.x * 0.7 + 3.0, i.y * 0.9 + seed * 5.0));
+    float3 e = win * lit * level * col * bright;
+    if (crown > 0.5 && c.y > floors - 3.2) e += crownColor(crown) * bright * 0.9;
+    // dark glass catching a trace of the city glow, and a little distance haze
+    e += float3(0.010, 0.011, 0.016) * (1.0 - in.uv.y) * 0.25 * (1.0 - haze)
+       + float3(0.016, 0.018, 0.026) * haze * 0.35;
+    float3 wall = mix(float3(0.085, 0.11, 0.13), float3(0.23, 0.27, 0.30), saturate(haze));
+    float3 day = wall * mix(1.0, 0.62, win) + e * 0.10;
+    return float4(mix(e, day, daylight), 1.0);
+}
+
+fragment float4 shapeFragment(ShapeVOut in [[stage_in]], constant Uniforms& U [[buffer(0)]]) {
+    float kind = in.info.x;
+    float pattern = in.info.z;
+    float t = U.a.y;
+    if (kind > 2.5 && kind < 3.5) return facadeColor(in, t, U.h.w);
+    if (kind > 4.5) {
+        float3 solid = in.color.rgb * in.color.a;
+        return float4(mix(solid, float3(0.09, 0.11, 0.13) + solid * 0.65, U.h.w), 1.0);
+    } // solid: an airframe, opaque
+    // in the Airport scene everything else glows on top of the airframes without hiding the scene
+    float coverage = U.m.x > 4.5 ? 0.0 : 1.0;
+    if (kind > 3.5) {                          // soft glare: landing lights in the rain
+        float2 d = (in.uv - 0.5) * 2.0;
+        return float4(in.color.rgb * in.color.a * exp(-dot(d, d) * 3.0) * mix(1.0, 0.22, U.h.w), coverage);
+    }
+    float m = 1.0;
+    if (kind > 0.5 && kind < 1.5) {
+        float2 pa = in.g - in.p0, ba = in.p1 - in.p0;
+        float hh = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-10), 0.0, 1.0);
+        float d = length(pa - ba * hh);
+        float hw = in.info.y * 0.5;
+        m = 1.0 - smoothstep(hw * 0.5, hw * 1.9, d);
+    } else if (kind > 1.5) {                   // water streak: fades away, shimmers
+        m = exp(-in.uv.y * 1.8) * smoothstep(0.5, 0.8, vnoise(float2(in.g.x * 40.0, in.g.y * 320.0 + t * 1.5)));
+    } else if (pattern > 0.0) {                // lettering
+        m = 0.45 + 0.55 * smoothstep(0.35, 0.6, vnoise(float2(in.g.x * 500.0, in.g.y * pattern)));
+    } else if (pattern < -0.5) {               // LED screen: two complementary colour fields + scanlines
+        float split = smoothstep(0.3, 0.7, vnoise(float2(in.g.x * 8.0, in.g.y * 10.0 + t * 0.2)));
+        m = (pattern > -1.5 ? split : 1.0 - split) * (0.7 + 0.3 * sin(in.g.y * 1400.0));
+    }
+    if (in.info.w > 0.5) {                     // reflection in the wet road
+        m *= 0.4 + 0.6 * smoothstep(0.4, 0.7, vnoise(float2(in.g.x * 60.0, in.g.y * 6.0)));
+    }
+    if (U.h.y > 0.5) {                         // keep the neon clock's corner calm
+        float aspect = U.a.x;
+        float corner = smoothstep(aspect - 0.75, aspect - 0.45, in.g.x) * (1.0 - smoothstep(0.26, 0.42, in.g.y));
+        m *= 1.0 - 0.75 * corner;
+    }
+    return float4(in.color.rgb * in.color.a * m * mix(1.0, 0.20, U.h.w), coverage);
 }
 
 // ───────────────────────── 3. water height field ─────────────────────────
@@ -334,6 +643,45 @@ fragment float4 fogFragment(FSOut in [[stage_in]],
 
 // ───────────────────────── 5. composite ─────────────────────────
 
+// Falling rain between the window and the river: thin streaks, only visible
+// where there is light behind them.
+float rainCurtain(float2 g, float t, float heavy) {
+    // Each streak is a drop smeared by the exposure: ~2–3 % of the screen height,
+    // falling at roughly half a screen per second. The far layer is slower,
+    // shorter and fainter, which gives the curtain some depth.
+    // Heavy rain: far more streaks, a little faster.
+    // Every column gets its own independent rhythm, speed and phase, and every
+    // single drop its own offset, length and chance to be missing — so streaks
+    // never line up into horizontal rows.
+    const float speeds[2]  = { 0.55, 0.36 };     // screen heights per second
+    const float lengths[2] = { 0.028, 0.017 };   // screen heights
+    const float columns[2] = { 300.0, 460.0 };   // streak columns across the screen height
+    const float gains[2]   = { 1.0, 0.55 };
+    float threshold = mix(0.72, 0.12, heavy);    // share of columns that carry rain: ~28 % light, ~88 % heavy
+    float total = 0.0;
+    for (int L = 0; L < 2; L++) {
+        float fl = float(L);
+        float2 p = float2(g.x + g.y * mix(0.05, 0.08, heavy), g.y);
+        float column = floor(p.x * columns[L]);
+        float lx = fract(p.x * columns[L]) - 0.5;
+        float3 ch = hash32(float2(column, 11.0 + fl * 3.0));       // presence, rhythm, speed
+        float phase = hash12(float2(column * 1.37 + 5.3, 7.1 + fl));
+        float rep = (2.5 + 2.0 * ch.y) * mix(1.0, 1.6, heavy);    // drops per screen height
+        float speed = speeds[L] * (0.8 + 0.4 * ch.z) * mix(1.0, 1.15, heavy);
+        float w = (p.y - t * speed) * rep + phase * 17.0;
+        float k = floor(w);                                        // which drop of this column
+        float3 dh = hash32(float2(column * 0.731 + k * 1.913, 3.7 + fl));
+        float start = dh.x * 0.55;                                 // drop's own place in its cycle
+        float len = lengths[L] * rep * (0.7 + 0.6 * dh.y);         // and its own length
+        float v = fract(w) - start;
+        float streak = smoothstep(0.0, len * 0.3, v) * (1.0 - smoothstep(len * 0.55, len, v));
+        float present = step(mix(0.3, 0.12, heavy), dh.z);         // some drops are simply missing
+        float line = 1.0 - smoothstep(0.08, 0.35, abs(lx));
+        total += streak * present * line * step(threshold, ch.x) * (0.4 + 0.6 * ch.x) * gains[L];
+    }
+    return total;
+}
+
 struct Bead { float2 n; float mask; };
 
 // Tiny droplets: condensation beads on the fog, or residue left in fresh trails.
@@ -407,7 +755,12 @@ fragment float4 compositeFragment(FSOut in [[stage_in]],
 
     float3 blurCol = blurT.sample(s, uv).rgb;
     float lum = dot(blurCol, float3(0.2126, 0.7152, 0.0722));
-    float3 fogCol = blurCol * 0.8 + lum * 0.12 + mix(float3(0.008, 0.010, 0.013), float3(0.035, 0.040, 0.045), U.l.x); // milky scatter
+    // rain falling outside, between the window and the lights (every scene)
+    // Streaks are lit by what is behind them; bright neon is compressed so the
+    // light rain stays light in front of Tokyo's signs too.
+    float3 rainLight = blurCol / (1.0 + lum * 1.5);
+    clearCol += rainCurtain(float2(uv.x * aspect, uv.y), t, U.h.z) * rainLight * mix(1.1, 2.6, U.h.z);
+    float3 fogCol = blurCol * 0.8 + lum * 0.12 + mix(float3(0.008, 0.010, 0.013), float3(0.035, 0.040, 0.045), U.h.w); // milky scatter
     float3 glass = mix(clearCol, fogCol, fog);
 
     Bead b1 = microDrop(g,  90.0,  0.0, aspect, 0.0, fogT, s);

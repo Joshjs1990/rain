@@ -14,11 +14,13 @@ import ScreenSaver
 
 enum RainOptions {
     private static let showClockKey = "ShowClock"
+    private static let sceneKey = "Scene"
+    private static let heavyRainKey = "HeavyRain"
 
     private static var defaults: ScreenSaverDefaults? {
         let id = Bundle(for: RainView.self).bundleIdentifier ?? "Rain"
         let d = ScreenSaverDefaults(forModuleWithName: id)
-        d?.register(defaults: [showClockKey: false])
+        d?.register(defaults: [showClockKey: false, sceneKey: RainScene.street.rawValue, heavyRainKey: false])
         return d
     }
 
@@ -30,83 +32,24 @@ enum RainOptions {
             d.synchronize()
         }
     }
-}
 
-// MARK: - Localisation
-
-enum RainStrings {
-    /// [language: (show clock, done)] — every language macOS can be set to.
-    private static let table: [String: (String, String)] = [
-        "en": ("Show clock", "Done"),
-        "ar": ("إظهار الساعة", "تم"),
-        "bg": ("Показвай часовник", "Готово"),
-        "bn": ("ঘড়ি দেখান", "সম্পন্ন"),
-        "ca": ("Mostra el rellotge", "Fet"),
-        "cs": ("Zobrazovat hodiny", "Hotovo"),
-        "da": ("Vis ur", "Færdig"),
-        "de": ("Uhr anzeigen", "Fertig"),
-        "el": ("Εμφάνιση ρολογιού", "Τέλος"),
-        "es": ("Mostrar reloj", "OK"),
-        "et": ("Kuva kell", "Valmis"),
-        "fi": ("Näytä kello", "Valmis"),
-        "fr": ("Afficher l’horloge", "OK"),
-        "gu": ("ઘડિયાળ બતાવો", "થઈ ગયું"),
-        "he": ("הצגת שעון", "סיום"),
-        "hi": ("घड़ी दिखाएँ", "पूर्ण"),
-        "hr": ("Prikaži sat", "Gotovo"),
-        "hu": ("Óra megjelenítése", "Kész"),
-        "id": ("Tampilkan jam", "Selesai"),
-        "it": ("Mostra orologio", "Fine"),
-        "ja": ("時計を表示", "完了"),
-        "kk": ("Сағатты көрсету", "Дайын"),
-        "kn": ("ಗಡಿಯಾರ ತೋರಿಸಿ", "ಮುಗಿದಿದೆ"),
-        "ko": ("시계 표시", "완료"),
-        "lt": ("Rodyti laikrodį", "Atlikta"),
-        "lv": ("Rādīt pulksteni", "Gatavs"),
-        "ml": ("ക്ലോക്ക് കാണിക്കുക", "പൂർത്തിയായി"),
-        "mr": ("घड्याळ दाखवा", "पूर्ण झाले"),
-        "ms": ("Tunjukkan jam", "Selesai"),
-        "nb": ("Vis klokke", "Ferdig"),
-        "nl": ("Toon klok", "Gereed"),
-        "or": ("ଘଣ୍ଟା ଦେଖାନ୍ତୁ", "ହୋଇଗଲା"),
-        "pa": ("ਘੜੀ ਦਿਖਾਓ", "ਹੋ ਗਿਆ"),
-        "pl": ("Wyświetlaj zegar", "Gotowe"),
-        "pt": ("Mostrar relógio", "OK"),
-        "ro": ("Afișează ceasul", "Gata"),
-        "ru": ("Показывать часы", "Готово"),
-        "sk": ("Zobrazovať hodiny", "Hotovo"),
-        "sl": ("Prikaži uro", "Končano"),
-        "sr": ("Прикажи сат", "Готово"),
-        "sv": ("Visa klocka", "Klar"),
-        "ta": ("கடிகாரத்தைக் காட்டு", "முடிந்தது"),
-        "te": ("గడియారం చూపించు", "పూర్తయింది"),
-        "th": ("แสดงนาฬิกา", "เสร็จสิ้น"),
-        "tr": ("Saati göster", "Bitti"),
-        "uk": ("Показувати годинник", "Готово"),
-        "ur": ("گھڑی دکھائیں", "ہو گیا"),
-        "vi": ("Hiển thị đồng hồ", "Xong"),
-        "zh-Hans": ("显示时钟", "完成"),
-        "zh-Hant": ("顯示時鐘", "完成"),
-    ]
-
-    private static var entry: (String, String) {
-        for id in Locale.preferredLanguages {
-            let locale = Locale(identifier: id)
-            let language = locale.language.languageCode?.identifier ?? id
-            if language == "zh" {
-                let script = locale.language.script?.identifier
-                let region = locale.region?.identifier
-                let traditional = script == "Hant" || (script == nil && ["TW", "HK", "MO"].contains(region ?? ""))
-                return table[traditional ? "zh-Hant" : "zh-Hans"]!
-            }
-            if language == "no" || language == "nn" { return table["nb"]! }
-            if let e = table[language] { return e }
+    static var heavyRain: Bool {
+        get { defaults?.bool(forKey: heavyRainKey) ?? false }
+        set {
+            guard let d = defaults else { return }
+            d.set(newValue, forKey: heavyRainKey)
+            d.synchronize()
         }
-        return table["en"]!
     }
 
-    static var showClock: String { entry.0 }
-    static var done: String { entry.1 }
+    static var scene: RainScene {
+        get { RainScene(rawValue: defaults?.string(forKey: sceneKey) ?? "") ?? .street }
+        set {
+            guard let d = defaults else { return }
+            d.set(newValue.rawValue, forKey: sceneKey)
+            d.synchronize()
+        }
+    }
 }
 
 // MARK: - Options sheet
@@ -115,23 +58,44 @@ final class RainOptionsSheet: NSObject {
 
     let window: NSWindow
     private let toggle = NSSwitch()
-    private let onChange: (Bool) -> Void
+    private let heavyToggle = NSSwitch()
+    private let scenes = NSPopUpButton(frame: .zero, pullsDown: false)
+    var onClockChange: (Bool) -> Void = { _ in }
+    var onSceneChange: (RainScene) -> Void = { _ in }
+    var onHeavyRainChange: (Bool) -> Void = { _ in }
 
-    init(onChange: @escaping (Bool) -> Void) {
-        self.onChange = onChange
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 340, height: 120),
-                          styleMask: [.titled], backing: .buffered, defer: true)
+    /// A new sheet is made for every request (see `RainView.configureSheet`); the window is
+    /// never released on close, so the host can't end up holding a dead one.
+    override init() {
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 340, height: 160),
+                          styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
         super.init()
 
-        let label = NSTextField(labelWithString: RainStrings.showClock)
+        scenes.addItems(withTitles: RainScene.allCases.map(\.title))
+        scenes.selectItem(at: RainScene.allCases.firstIndex(of: RainOptions.scene) ?? 0)
+        scenes.target = self
+        scenes.action = #selector(sceneChosen(_:))
+
         toggle.state = RainOptions.showClock ? .on : .off
         toggle.target = self
         toggle.action = #selector(toggled(_:))
 
-        let row = NSStackView(views: [label, NSView(), toggle])
-        row.orientation = .horizontal
-        row.distribution = .fill
-        label.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        func row(_ title: String, _ control: NSView) -> NSStackView {
+            let label = NSTextField(labelWithString: title)
+            label.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+            let r = NSStackView(views: [label, NSView(), control])
+            r.orientation = .horizontal
+            r.distribution = .fill
+            r.alignment = .centerY
+            return r
+        }
+        let sceneRow = row(RainStrings.scene, scenes)
+        let clockRow = row(RainStrings.showClock, toggle)
+        heavyToggle.state = RainOptions.heavyRain ? .on : .off
+        heavyToggle.target = self
+        heavyToggle.action = #selector(heavyToggled(_:))
+        let heavyRow = row(RainStrings.heavyRain, heavyToggle)
 
         let done = NSButton(title: RainStrings.done, target: self, action: #selector(close(_:)))
         done.bezelStyle = .push
@@ -139,13 +103,32 @@ final class RainOptionsSheet: NSObject {
         let buttons = NSStackView(views: [NSView(), done])
         buttons.orientation = .horizontal
 
-        let stack = NSStackView(views: [row, buttons])
+        // header: name and version, the project page, then a hairline above the options
+        let version = Bundle(for: RainView.self).object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+        let title = NSTextField(labelWithString: version.isEmpty ? "Rain" : "Rain \(version)")
+        title.font = .systemFont(ofSize: 20, weight: .semibold)
+
+        let link = NSButton(title: "", target: self, action: #selector(openProjectPage(_:)))
+        link.isBordered = false
+        link.attributedTitle = NSAttributedString(string: Self.projectURL.host.map { $0 + Self.projectURL.path } ?? "", attributes: [
+            .font: NSFont.systemFont(ofSize: 12),
+            .foregroundColor: NSColor.linkColor,
+        ])
+        link.toolTip = Self.projectURL.absoluteString
+
+        let separator = NSBox()
+        separator.boxType = .separator
+
+        let stack = NSStackView(views: [title, link, separator, sceneRow, heavyRow, clockRow, buttons])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 20
+        stack.setCustomSpacing(2, after: title)
+        stack.setCustomSpacing(14, after: link)
+        stack.setCustomSpacing(16, after: separator)
         stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
         stack.translatesAutoresizingMaskIntoConstraints = false
-        for v in [row, buttons] {
+        for v in [separator, sceneRow, heavyRow, clockRow, buttons] {
             v.translatesAutoresizingMaskIntoConstraints = false
             v.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -40).isActive = true
         }
@@ -160,19 +143,50 @@ final class RainOptionsSheet: NSObject {
             content.widthAnchor.constraint(greaterThanOrEqualToConstant: 340),
         ])
         window.contentView = content
+        content.layoutSubtreeIfNeeded()
+        let size = content.fittingSize
+        window.setContentSize(NSSize(width: max(size.width, 340), height: max(size.height, 150)))
+    }
+
+    private static let projectURL = URL(string: "https://github.com/mariuszostrowski/rain")!
+
+    @objc private func openProjectPage(_ sender: Any?) {
+        NSWorkspace.shared.open(Self.projectURL)
+    }
+
+    /// Shows the stored settings (they may have changed since the sheet was last open).
+    func refresh() {
+        toggle.state = RainOptions.showClock ? .on : .off
+        heavyToggle.state = RainOptions.heavyRain ? .on : .off
+        scenes.selectItem(at: RainScene.allCases.firstIndex(of: RainOptions.scene) ?? 0)
+    }
+
+    @objc private func heavyToggled(_ sender: NSSwitch) {
+        let on = sender.state == .on
+        RainOptions.heavyRain = on
+        onHeavyRainChange(on)
     }
 
     @objc private func toggled(_ sender: NSSwitch) {
         let on = sender.state == .on
         RainOptions.showClock = on
-        onChange(on)
+        onClockChange(on)
+    }
+
+    @objc private func sceneChosen(_ sender: NSPopUpButton) {
+        let i = max(0, sender.indexOfSelectedItem)
+        let scene = RainScene.allCases[min(i, RainScene.allCases.count - 1)]
+        RainOptions.scene = scene
+        onSceneChange(scene)
     }
 
     @objc private func close(_ sender: Any?) {
-        if let parent = window.sheetParent {
-            parent.endSheet(window)
-        } else {
-            window.close()
-        }
+        dismiss()
+    }
+
+    /// Ends the sheet however it was presented, and takes it off screen.
+    func dismiss() {
+        window.sheetParent?.endSheet(window)
+        window.orderOut(nil)
     }
 }

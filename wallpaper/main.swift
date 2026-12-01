@@ -56,9 +56,10 @@ final class WallpaperView: NSView {
         resizeDrawable()
     }
 
-    func prepare(clock: Bool, daylight: Float) -> Bool {
+    func prepare(clock: Bool, daylight: Float, scene: RainScene, worldSeed: UInt64, heavyRain: Bool) -> Bool {
         resizeDrawable()
-        renderer = RainRenderer(layer: metalLayer, bundle: .main, isPreview: false)
+        renderer = RainRenderer(layer: metalLayer, bundle: .main, isPreview: false, scene: scene, worldSeed: worldSeed)
+        renderer?.heavyRain = heavyRain
         renderer?.clockEnabled = clock
         renderer?.cameraDriftEnabled = false
         targetDaylight = daylight
@@ -67,6 +68,7 @@ final class WallpaperView: NSView {
     }
 
     func setClock(_ enabled: Bool) { renderer?.clockEnabled = enabled }
+    func setHeavyRain(_ enabled: Bool) { renderer?.heavyRain = enabled }
     func setDaylight(_ value: Float) { targetDaylight = value }
 
     func start(fps: Int) {
@@ -106,6 +108,18 @@ final class WallpaperController: NSObject, NSApplicationDelegate {
     private var sleeping = false
     private var sessionInactive = false
     private var lightingTimer: Timer?
+    private var weatherTask: URLSessionDataTask?
+    private var weatherGeneration = UUID()
+    private var nextWeatherCheck = Date.distantPast
+    private var weatherRain: Bool?
+    private var weatherDate: Date?
+    private var scene: RainScene { RainScene(rawValue: defaults.string(forKey: "Scene") ?? "street") ?? .street }
+    private var manualHeavyRain: Bool { defaults.bool(forKey: "HeavyRain") }
+    private var liveWeather: Bool { defaults.bool(forKey: "LiveWeather") }
+    private var effectiveHeavyRain: Bool {
+        guard liveWeather, let weatherDate, Date().timeIntervalSince(weatherDate) < 3600, let weatherRain else { return manualHeavyRain }
+        return weatherRain
+    }
     private let defaults = UserDefaults.standard
     private var enabled: Bool { defaults.bool(forKey: "Enabled") }
     private var clock: Bool { defaults.bool(forKey: "Clock") }
@@ -123,11 +137,12 @@ final class WallpaperController: NSObject, NSApplicationDelegate {
     }
     @objc private func updateLighting() {
         let value = currentDaylight()
-        views.forEach { $0.setDaylight(value) }
+        views.forEach { $0.setDaylight(value); $0.setHeavyRain(effectiveHeavyRain) }
+        refreshWeatherIfNeeded()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        defaults.register(defaults: ["Enabled": true, "Clock": false, "FPS": 30, "Eco": false])
+        defaults.register(defaults: ["Enabled": true, "Clock": false, "FPS": 30, "Eco": false, "Scene": "street", "HeavyRain": false, "LiveWeather": false])
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = status.button {
             button.image = NSImage(systemSymbolName: "cloud.rain", accessibilityDescription: "Rain Wallpaper")
@@ -173,6 +188,22 @@ final class WallpaperController: NSObject, NSApplicationDelegate {
         }
         appearance.submenu = lighting
         menu.addItem(appearance)
+        let sceneItem = NSMenuItem(title: "Scene", action: nil, keyEquivalent: "")
+        let scenes = NSMenu()
+        for (index, choice) in RainScene.allCases.enumerated() {
+            scenes.addItem(item(choice.title, action: #selector(changeScene(_:)), checked: scene == choice, tag: index))
+        }
+        sceneItem.submenu = scenes
+        menu.addItem(sceneItem)
+        menu.addItem(item("Heavy Rain (Manual / Fallback)", action: #selector(toggleHeavyRain), checked: manualHeavyRain))
+        menu.addItem(item("Follow Local Weather (Open-Meteo)", action: #selector(toggleLiveWeather), checked: liveWeather))
+        if liveWeather {
+            let caption = weatherRain == nil ? "Weather: awaiting data / manual fallback" : (effectiveHeavyRain ? "Weather: heavy rain" : "Weather: normal rain")
+            let note = NSMenuItem(title: caption, action: nil, keyEquivalent: "")
+            note.isEnabled = false
+            menu.addItem(note)
+            menu.addItem(item("Weather Data: Open-Meteo", action: #selector(openWeatherSource)))
+        }
         menu.addItem(.separator())
         for rate in [15, 30, 60] {
             menu.addItem(item("\(rate) FPS", action: #selector(changeFPS(_:)), checked: fps == rate, tag: rate))
@@ -203,6 +234,7 @@ final class WallpaperController: NSObject, NSApplicationDelegate {
         removeWindows()
         guard enabled else { refreshMenu(); return }
         let level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
+        let worldSeed = UInt64.random(in: 1...UInt64.max)
         for screen in NSScreen.screens {
             let window = WallpaperWindow(contentRect: screen.frame, styleMask: .borderless,
                                          backing: .buffered, defer: false)
@@ -217,7 +249,7 @@ final class WallpaperController: NSObject, NSApplicationDelegate {
             window.hidesOnDeactivate = false
             let view = WallpaperView(frame: NSRect(origin: .zero, size: screen.frame.size))
             window.contentView = view
-            guard view.prepare(clock: clock, daylight: currentDaylight()) else {
+            guard view.prepare(clock: clock, daylight: currentDaylight(), scene: scene, worldSeed: worldSeed, heavyRain: effectiveHeavyRain) else {
                 window.close()
                 NSLog("Rain Wallpaper: renderer unavailable for display")
                 continue
@@ -243,6 +275,79 @@ final class WallpaperController: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func changeScene(_ sender: NSMenuItem) {
+        guard RainScene.allCases.indices.contains(sender.tag) else { return }
+        defaults.set(RainScene.allCases[sender.tag].rawValue, forKey: "Scene")
+        rebuild()
+    }
+    @objc private func toggleHeavyRain() {
+        defaults.set(!manualHeavyRain, forKey: "HeavyRain")
+        views.forEach { $0.setHeavyRain(effectiveHeavyRain) }
+        refreshMenu()
+    }
+    @objc private func openWeatherSource() {
+        if let url = URL(string: "https://open-meteo.com/") { NSWorkspace.shared.open(url) }
+    }
+    @objc private func toggleLiveWeather() {
+        if liveWeather {
+            defaults.set(false, forKey: "LiveWeather")
+            resetWeather()
+            refreshMenu()
+            return
+        }
+        guard coordinates != nil else {
+            let alert = NSAlert()
+            alert.messageText = "Set a weather location first"
+            alert.informativeText = "Set approximate town coordinates under Day / Night, then enable local weather. No location permission is required."
+            alert.runModal()
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "Enable local weather?"
+        alert.informativeText = "Rain will send your approximate coordinates (rounded to 0.1 degrees) to Open-Meteo about every 15 minutes while active. Your IP address is visible to the provider. The wallpaper remains rainy in dry weather; heavy rain follows local precipitation. Disable this any time. Weather data by Open-Meteo."
+        alert.addButton(withTitle: "Enable")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        defaults.set(true, forKey: "LiveWeather")
+        resetWeather()
+        refreshWeatherIfNeeded()
+        refreshMenu()
+    }
+    private func resetWeather() {
+        weatherGeneration = UUID()
+        weatherTask?.cancel()
+        weatherTask = nil
+        weatherRain = nil
+        weatherDate = nil
+        nextWeatherCheck = .distantPast
+        views.forEach { $0.setHeavyRain(effectiveHeavyRain) }
+    }
+    private func refreshWeatherIfNeeded() {
+        guard enabled, !sleeping, !sessionInactive, liveWeather, let coordinates,
+              weatherTask == nil, Date() >= nextWeatherCheck else { return }
+        guard let url = LocalWeather.url(coordinates: coordinates) else { return }
+        nextWeatherCheck = Date().addingTimeInterval(900)
+        let generation = weatherGeneration
+        let task = URLSession.shared.dataTask(with: URLRequest(url: url, timeoutInterval: 15)) { [weak self] data, response, _ in
+            let result: LocalWeather? = {
+                guard let data, let http = response as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+                return try? JSONDecoder().decode(LocalWeather.self, from: data)
+            }()
+            DispatchQueue.main.async {
+                guard let self, self.weatherGeneration == generation, self.liveWeather else { return }
+                self.weatherTask = nil
+                if let result {
+                    self.weatherRain = result.isHeavyRain
+                    self.weatherDate = Date()
+                }
+                self.views.forEach { $0.setHeavyRain(self.effectiveHeavyRain) }
+                self.refreshMenu()
+            }
+        }
+        weatherTask = task
+        task.resume()
+    }
+
     @objc private func changeLighting(_ sender: NSMenuItem) {
         defaults.set(sender.tag, forKey: "LightingMode")
         updateLighting(); refreshMenu()
@@ -250,6 +355,8 @@ final class WallpaperController: NSObject, NSApplicationDelegate {
     @objc private func clearSolarLocation() {
         defaults.removeObject(forKey: "SolarLatitude")
         defaults.removeObject(forKey: "SolarLongitude")
+        defaults.set(false, forKey: "LiveWeather")
+        resetWeather()
         updateLighting(); refreshMenu()
     }
     @objc private func setSolarLocation() {
@@ -274,6 +381,9 @@ final class WallpaperController: NSObject, NSApplicationDelegate {
         }
         defaults.set(c.latitude, forKey: "SolarLatitude")
         defaults.set(c.longitude, forKey: "SolarLongitude")
+        // Changing the location requires fresh consent for network use.
+        defaults.set(false, forKey: "LiveWeather")
+        resetWeather()
         updateLighting(); refreshMenu()
     }
 
@@ -310,6 +420,7 @@ final class WallpaperController: NSObject, NSApplicationDelegate {
     }
     @objc private func quit() { NSApp.terminate(nil) }
     func applicationWillTerminate(_ notification: Notification) {
+        resetWeather()
         lightingTimer?.invalidate()
         lightingTimer = nil
         removeWindows()
