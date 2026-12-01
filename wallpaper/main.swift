@@ -16,6 +16,7 @@ final class WallpaperView: NSView {
     private var timer: Timer?
     private var lastTime: CFTimeInterval = 0
     private var targetDaylight: Float = 0
+    private var renderQuality: RenderQuality = .high
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -34,13 +35,13 @@ final class WallpaperView: NSView {
     override func updateLayer() {}
 
     private func resizeDrawable() {
-        // Cap render resolution to limit sustained GPU load on Retina displays.
-        let scale = window?.backingScaleFactor ?? 1
-        let cap = 1920.0 / max(1, bounds.width)
-        let actual = min(scale, cap)
+        // Match the original screen saver's backing resolution in High mode.
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let actual = renderQuality.scale(forWidth: bounds.width, nativeScale: scale)
+        let size = CGSize(width: max(1, (bounds.width * actual).rounded()),
+                          height: max(1, (bounds.height * actual).rounded()))
         metalLayer.contentsScale = actual
-        metalLayer.drawableSize = CGSize(width: max(1, bounds.width * actual),
-                                         height: max(1, bounds.height * actual))
+        if metalLayer.drawableSize != size { metalLayer.drawableSize = size }
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -56,7 +57,8 @@ final class WallpaperView: NSView {
         resizeDrawable()
     }
 
-    func prepare(clock: Bool, daylight: Float, scene: RainScene, worldSeed: UInt64, heavyRain: Bool) -> Bool {
+    func prepare(clock: Bool, daylight: Float, scene: RainScene, worldSeed: UInt64, heavyRain: Bool, quality: RenderQuality) -> Bool {
+        renderQuality = quality
         resizeDrawable()
         renderer = RainRenderer(layer: metalLayer, bundle: .main, isPreview: false, scene: scene, worldSeed: worldSeed)
         renderer?.heavyRain = heavyRain
@@ -70,6 +72,11 @@ final class WallpaperView: NSView {
     func setClock(_ enabled: Bool) { renderer?.clockEnabled = enabled }
     func setHeavyRain(_ enabled: Bool) { renderer?.heavyRain = enabled }
     func setDaylight(_ value: Float) { targetDaylight = value }
+    func setRenderQuality(_ quality: RenderQuality) {
+        guard quality != renderQuality else { return }
+        renderQuality = quality
+        resizeDrawable()
+    }
 
     func start(fps: Int) {
         pause()
@@ -126,6 +133,7 @@ final class WallpaperController: NSObject, NSApplicationDelegate {
     private var fps: Int { defaults.integer(forKey: "FPS") }
     private var eco: Bool { defaults.bool(forKey: "Eco") }
     private var effectiveFPS: Int { eco ? min(fps, 15) : fps }
+    private var renderQuality: RenderQuality { RenderQuality(rawValue: defaults.integer(forKey: "RenderQuality")) ?? .high }
     private var lightingMode: LightingMode { LightingMode(rawValue: defaults.integer(forKey: "LightingMode")) ?? .automatic }
     private var coordinates: SolarCoordinates? {
         guard defaults.object(forKey: "SolarLatitude") != nil, defaults.object(forKey: "SolarLongitude") != nil else { return nil }
@@ -142,7 +150,7 @@ final class WallpaperController: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        defaults.register(defaults: ["Enabled": true, "Clock": false, "FPS": 30, "Eco": false, "Scene": "street", "HeavyRain": false, "LiveWeather": false])
+        defaults.register(defaults: ["Enabled": true, "Clock": false, "FPS": 30, "Eco": false, "Scene": "street", "HeavyRain": false, "LiveWeather": false, "RenderQuality": RenderQuality.high.rawValue])
         status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = status.button {
             button.image = NSImage(systemSymbolName: "cloud.rain", accessibilityDescription: "Rain Wallpaper")
@@ -205,6 +213,13 @@ final class WallpaperController: NSObject, NSApplicationDelegate {
             menu.addItem(item("Weather Data: Open-Meteo", action: #selector(openWeatherSource)))
         }
         menu.addItem(.separator())
+        let qualityItem = NSMenuItem(title: "Render Quality", action: nil, keyEquivalent: "")
+        let qualityMenu = NSMenu()
+        for quality in RenderQuality.allCases {
+            qualityMenu.addItem(item(quality.title, action: #selector(changeQuality(_:)), checked: renderQuality == quality, tag: quality.rawValue))
+        }
+        qualityItem.submenu = qualityMenu
+        menu.addItem(qualityItem)
         for rate in [15, 30, 60] {
             menu.addItem(item("\(rate) FPS", action: #selector(changeFPS(_:)), checked: fps == rate, tag: rate))
         }
@@ -249,7 +264,7 @@ final class WallpaperController: NSObject, NSApplicationDelegate {
             window.hidesOnDeactivate = false
             let view = WallpaperView(frame: NSRect(origin: .zero, size: screen.frame.size))
             window.contentView = view
-            guard view.prepare(clock: clock, daylight: currentDaylight(), scene: scene, worldSeed: worldSeed, heavyRain: effectiveHeavyRain) else {
+            guard view.prepare(clock: clock, daylight: currentDaylight(), scene: scene, worldSeed: worldSeed, heavyRain: effectiveHeavyRain, quality: renderQuality) else {
                 window.close()
                 NSLog("Rain Wallpaper: renderer unavailable for display")
                 continue
@@ -391,6 +406,14 @@ final class WallpaperController: NSObject, NSApplicationDelegate {
     @objc private func toggleClock() {
         defaults.set(!clock, forKey: "Clock")
         views.forEach { $0.setClock(clock) }
+        refreshMenu()
+    }
+    @objc private func changeQuality(_ sender: NSMenuItem) {
+        guard let quality = RenderQuality(rawValue: sender.tag) else { return }
+        defaults.set(quality.rawValue, forKey: "RenderQuality")
+        // Resizes existing views instead of selecting a new world. GPU fog textures
+        // are recreated on the next frame, but the drop and scene simulation survive.
+        views.forEach { $0.setRenderQuality(quality) }
         refreshMenu()
     }
     @objc private func changeFPS(_ sender: NSMenuItem) {

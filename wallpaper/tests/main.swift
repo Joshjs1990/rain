@@ -29,3 +29,11 @@ check(Daylight.value(mode: .system, date: Date(), coordinates: nil, systemDark: 
 check(Daylight.value(mode: .day, date: Date(), coordinates: nil, systemDark: true) == 1, "Day override")
 check(Daylight.value(mode: .night, date: Date(), coordinates: nil, systemDark: false) == 0, "Night override")
 check(SolarCoordinates(latitude: 91, longitude: 0) == nil && SolarCoordinates(latitude: 0, longitude: .nan) == nil, "Invalid coordinates")
+
+check(RenderQuality.high.scale(forWidth: 1280, nativeScale: 2) == 2, "High Retina native scale")
+check(RenderQuality.high.scale(forWidth: 1920, nativeScale: 1) == 1, "High standard display")
+check(abs(RenderQuality.balanced.scale(forWidth: 1280, nativeScale: 2) - 1.7) < 0.00001, "Balanced 85 percent")
+check(RenderQuality.performance.scale(forWidth: 1280, nativeScale: 2) == 1.5, "Performance 1920 pixel cap")
+check(RenderQuality.performance.scale(forWidth: 1440, nativeScale: 1) == 1, "Performance does not upscale")
+check(RenderQuality.performance.scale(forWidth: 3840, nativeScale: 2) == 0.5, "Performance large display")
+check(RenderQuality.performance.scale(forWidth: 0, nativeScale: 2) == 2, "Zero-width initialization safe")

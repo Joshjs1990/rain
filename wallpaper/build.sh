@@ -6,11 +6,11 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp wallpaper/Info.plist "$APP/Contents/Info.plist"
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
-xcrun --sdk macosx swiftc wallpaper/Daylight.swift wallpaper/tests/main.swift -o "$PWD/build-wallpaper/test-daylight"
+xcrun --sdk macosx swiftc wallpaper/Daylight.swift wallpaper/RenderQuality.swift wallpaper/tests/main.swift -o "$PWD/build-wallpaper/test-daylight"
 "$PWD/build-wallpaper/test-daylight"
 xcrun --sdk macosx swiftc -swift-version 5 -O \
   -target arm64-apple-macos26.0 -sdk "$SDK" \
-  rain/RainRenderer.swift rain/DropSimulation.swift rain/BokehField.swift rain/NeonClock.swift rain/SceneWorld.swift rain/RainStrings.swift rain/RiverWorld.swift rain/TokyoWorld.swift rain/TowersWorld.swift rain/LandingWorld.swift rain/AirportWorld.swift wallpaper/Daylight.swift wallpaper/LocalWeather.swift wallpaper/main.swift \
+  rain/RainRenderer.swift rain/DropSimulation.swift rain/BokehField.swift rain/NeonClock.swift rain/SceneWorld.swift rain/RainStrings.swift rain/RiverWorld.swift rain/TokyoWorld.swift rain/TowersWorld.swift rain/LandingWorld.swift rain/AirportWorld.swift wallpaper/Daylight.swift wallpaper/LocalWeather.swift wallpaper/RenderQuality.swift wallpaper/main.swift \
   -framework AppKit -framework Metal -framework MetalKit -framework MetalPerformanceShaders \
   -framework QuartzCore -framework CoreText -framework ServiceManagement \
   -o "$APP/Contents/MacOS/RainWallpaper"
